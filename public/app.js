@@ -17,6 +17,7 @@ const state = {
     configured: false,
     authenticated: false,
     persistentVolumeConfigured: false,
+    githubSync: { enabled: false },
     uploadedItems: [],
     queuedFiles: [],
   },
@@ -65,6 +66,7 @@ const els = {
   adminPasswordInput: document.getElementById('adminPasswordInput'),
   adminLoginError: document.getElementById('adminLoginError'),
   adminStorageNotice: document.getElementById('adminStorageNotice'),
+  adminSyncGithubBtn: document.getElementById('adminSyncGithubBtn'),
   adminRestoreInput: document.getElementById('adminRestoreInput'),
   adminLogoutBtn: document.getElementById('adminLogoutBtn'),
   adminDropzone: document.getElementById('adminDropzone'),
@@ -473,9 +475,23 @@ function renderAdminState() {
     els.adminAuthStateBadge.textContent = 'Signed In';
     els.adminLoginPanel.hidden = true;
     els.adminWorkspacePanel.hidden = false;
-    els.adminStorageNotice.textContent = state.admin.persistentVolumeConfigured
-      ? 'Storage: Persistent DATA_DIR volume active'
-      : 'Storage: Live server disk (export backup or commit locally for Cloud Run persistence)';
+
+    const gh = state.admin.githubSync || { enabled: false };
+    if (gh.enabled) {
+      els.adminSyncGithubBtn.hidden = false;
+      const errSuffix = gh.lastError ? ` · Last warning: ${gh.lastError}` : '';
+      const commitSuffix = gh.lastCommitSha ? ` · Last commit: ${gh.lastCommitSha.slice(0, 7)}` : '';
+      els.adminStorageNotice.textContent = `GitHub Auto-Sync ON (${gh.repo}@${gh.branch})${commitSuffix}${errSuffix}`;
+      els.adminStorageNotice.classList.toggle('is-synced', !gh.lastError);
+      els.adminStorageNotice.classList.toggle('is-warn', Boolean(gh.lastError));
+    } else {
+      els.adminSyncGithubBtn.hidden = true;
+      els.adminStorageNotice.classList.remove('is-synced', 'is-warn');
+      els.adminStorageNotice.textContent = state.admin.persistentVolumeConfigured
+        ? 'Storage: Persistent DATA_DIR volume active (GitHub sync off)'
+        : 'Storage: Live disk only — set GITHUB_TOKEN + GITHUB_REPO secrets for automatic GitHub sync';
+    }
+
     renderAdminQueue();
     renderAdminUploadedList();
   } else {
@@ -484,7 +500,7 @@ function renderAdminState() {
     els.adminWorkspacePanel.hidden = true;
     els.adminConfigHint.innerHTML = state.admin.configured
       ? 'Enter your server <code>ADMIN_PASSWORD</code> to unlock private multi-batch uploads.'
-      : 'Administrator uploads are locked because <code>ADMIN_PASSWORD</code> is not set on the server. Set <code>ADMIN_PASSWORD</code> in Cloud Run environment variables (or PowerShell locally) and reload.';
+      : 'Administrator uploads are locked because <code>ADMIN_PASSWORD</code> is not set on the server. Set <code>ADMIN_PASSWORD</code> in Google AI Studio <strong>Settings → Secrets</strong> (or PowerShell locally) and reload.';
   }
 }
 
@@ -496,10 +512,12 @@ async function refreshAdminStatus() {
     state.admin.configured = Boolean(data.configured);
     state.admin.authenticated = Boolean(data.authenticated);
     state.admin.persistentVolumeConfigured = Boolean(data.persistentVolumeConfigured);
+    state.admin.githubSync = data.githubSync || { enabled: false };
     state.admin.uploadedItems = data.uploadedItems || [];
   } catch {
     state.admin.configured = false;
     state.admin.authenticated = false;
+    state.admin.githubSync = { enabled: false };
     state.admin.uploadedItems = [];
   }
   renderAdminState();
@@ -703,6 +721,28 @@ function bindEvents() {
     showToast('Signed out of Administrator console.');
   });
 
+  els.adminSyncGithubBtn.addEventListener('click', async () => {
+    els.adminSyncGithubBtn.disabled = true;
+    els.adminSyncGithubBtn.textContent = 'Syncing...';
+    try {
+      const res = await fetch('./api/admin/sync-github', {
+        method: 'POST',
+        credentials: 'same-origin',
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `Sync failed (HTTP ${res.status})`);
+      }
+      await Promise.all([refreshCatalogIndex(), refreshAdminStatus()]);
+      showToast(`Synced from GitHub (${data.totalMaterials} materials)!`);
+    } catch (err) {
+      showToast(`GitHub sync error: ${err.message}`);
+    } finally {
+      els.adminSyncGithubBtn.disabled = false;
+      els.adminSyncGithubBtn.textContent = 'Sync From GitHub';
+    }
+  });
+
   els.adminDropzone.addEventListener('click', () => els.adminFileInput.click());
   els.adminDropzone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -784,9 +824,23 @@ function bindEvents() {
 
       await Promise.all([refreshCatalogIndex(), refreshAdminStatus()]);
 
-      els.adminUploadStatus.textContent = `Uploaded ${data.uploaded.length} material(s)! Library now has ${data.totalMaterials} materials (${data.totalFiles} files, ${data.totalVerbatimFormatted}). You can drop more files to upload another batch anytime.`;
+      const gh = data.githubSync;
+      let syncMsg = '';
+      els.adminUploadStatus.classList.remove('is-warn');
+      if (gh?.enabled && gh.synced) {
+        syncMsg = ` Auto-committed to GitHub (${gh.repo}@${gh.branch}, commit ${gh.shortSha}).`;
+      } else if (gh?.enabled && !gh.synced) {
+        syncMsg = ` Warning: saved live on site, but GitHub sync failed (${gh.error}).`;
+        els.adminUploadStatus.classList.add('is-warn');
+      }
+
+      els.adminUploadStatus.textContent = `Uploaded ${data.uploaded.length} material(s)! Library now has ${data.totalMaterials} materials (${data.totalFiles} files, ${data.totalVerbatimFormatted}).${syncMsg}`;
       els.adminUploadStatus.hidden = false;
-      showToast(`Uploaded ${data.uploaded.length} material(s) successfully!`);
+      showToast(
+        gh?.synced
+          ? `Uploaded & pushed to GitHub (${gh.shortSha})!`
+          : `Uploaded ${data.uploaded.length} material(s)!`
+      );
     } catch (err) {
       showToast(`Upload error: ${err.message}`);
     } finally {

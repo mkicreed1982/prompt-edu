@@ -973,3 +973,17 @@ html, body {
     grid-template-columns: 1fr;
   }
 }
+
+
+.admin-storage-pill.is-synced {
+  color: var(--emerald);
+  border-color: rgba(16, 185, 129, 0.4);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.admin-storage-pill.is-warn,
+.admin-status-msg.is-warn {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+}

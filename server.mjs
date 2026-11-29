@@ -6,13 +6,18 @@ import { gzipSync, inflateRawSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 /**
- * Zero-dependency static + Admin-Only Multi-Upload HTTP server
+ * Zero-dependency static + Admin-Only Multi-Upload + GitHub Auto-Sync HTTP server
  * for Google AI Studio Build & Cloud Run.
  *
  * Guarantees:
- * - Zero outbound network calls (no Gemini API, no TypeSafe API, no external APIs).
+ * - Zero AI API consumption (no Gemini API, no TypeSafe API, zero npm dependencies).
  * - Public visitors have strictly read-only access.
- * - Administrator uploads require server-side ADMIN_PASSWORD + signed HttpOnly session cookie.
+ * - Administrator uploads/deletes require server-side ADMIN_PASSWORD + signed HttpOnly cookie.
+ * - When GITHUB_TOKEN and GITHUB_REPO are configured in server secrets:
+ *     1. Every admin upload, delete, or backup restore creates 1 atomic commit on GitHub.
+ *     2. On Cloud Run cold start (and via Admin "Sync From GitHub"), the server hydrates
+ *        the latest catalog-index.json and on-demand caches any newly uploaded materials/zips
+ *        from GitHub so live uploads never vanish across restarts.
  * - Binds 0.0.0.0 on process.env.PORT || 3000.
  */
 
@@ -30,6 +35,15 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILED_LOGINS = 10;
 
 const failedLoginAttempts = new Map();
+
+const githubSyncState = {
+  lastSyncAt: null,
+  lastCommitSha: null,
+  lastCommitUrl: null,
+  lastError: null,
+};
+
+let githubWriteQueue = Promise.resolve();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -106,6 +120,343 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
 };
+
+// ================= GITHUB SYNC CONFIG & ATOMIC COMMIT CLIENT =================
+
+function getGitHubConfig() {
+  const token = (process.env.GITHUB_TOKEN || '').trim();
+  const rawRepo = (process.env.GITHUB_REPO || '').trim();
+  const branch = (process.env.GITHUB_BRANCH || 'main').trim() || 'main';
+  const apiBase = (process.env.GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
+  const pathPrefix = (process.env.GITHUB_PATH_PREFIX ?? 'public')
+    .replace(/^\/+|\/+$/g, '');
+
+  if (!token || !rawRepo) {
+    return null;
+  }
+
+  // Accept "owner/repo" OR "https://github.com/owner/repo(.git)"
+  let cleaned = rawRepo
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length !== 2) {
+    return null;
+  }
+
+  return {
+    token,
+    owner: parts[0],
+    repo: parts[1],
+    fullRepo: `${parts[0]}/${parts[1]}`,
+    branch,
+    apiBase,
+    pathPrefix,
+  };
+}
+
+function toRepoPath(cfg, publicRelPath) {
+  const cleanRel = String(publicRelPath || '').replace(/^\/+/, '');
+  return cfg.pathPrefix ? `${cfg.pathPrefix}/${cleanRel}` : cleanRel;
+}
+
+function withGitHubLock(taskFn) {
+  const next = githubWriteQueue.then(taskFn, taskFn);
+  githubWriteQueue = next.catch(() => {});
+  return next;
+}
+
+async function githubApiRequest(cfg, apiPath, { method = 'GET', body = null, accept = 'application/vnd.github+json' } = {}) {
+  const url = `${cfg.apiBase}${apiPath}`;
+  const headers = {
+    Authorization: `Bearer ${cfg.token}`,
+    Accept: accept,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'agentvault-open-sync/1.0',
+  };
+  let bodyPayload;
+  if (body !== null) {
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    bodyPayload = JSON.stringify(body);
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: bodyPayload,
+      signal: controller.signal,
+    });
+    const rawBuf = Buffer.from(await res.arrayBuffer());
+    if (!res.ok) {
+      let msg = rawBuf.toString('utf8');
+      try {
+        const parsed = JSON.parse(msg);
+        if (parsed?.message) msg = parsed.message;
+      } catch {
+        // keep text
+      }
+      throw Object.assign(new Error(`GitHub API ${res.status}: ${msg}`), { status: res.status });
+    }
+    if (accept === 'application/vnd.github.raw+json') {
+      return rawBuf;
+    }
+    return rawBuf.length ? JSON.parse(rawBuf.toString('utf8')) : {};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Commit one or more file updates/deletions to GitHub in a SINGLE atomic commit.
+ * changes: Array<{ publicRelPath: string, buffer?: Buffer, delete?: boolean }>
+ */
+async function commitChangesToGitHub(message, changes) {
+  const cfg = getGitHubConfig();
+  if (!cfg) {
+    return { enabled: false, synced: false };
+  }
+
+  return withGitHubLock(async () => {
+    const attemptCommit = async () => {
+      const refPath = `/repos/${cfg.owner}/${cfg.repo}/git/ref/heads/${encodeURIComponent(cfg.branch)}`;
+      const refData = await githubApiRequest(cfg, refPath);
+      const headSha = refData?.object?.sha;
+      if (!headSha) throw new Error(`Could not resolve HEAD SHA for branch "${cfg.branch}".`);
+
+      const commitData = await githubApiRequest(
+        cfg,
+        `/repos/${cfg.owner}/${cfg.repo}/git/commits/${headSha}`
+      );
+      const baseTreeSha = commitData?.tree?.sha;
+      if (!baseTreeSha) throw new Error('Could not resolve base tree SHA on GitHub.');
+
+      const treeEntries = [];
+      for (const ch of changes) {
+        const repoPath = toRepoPath(cfg, ch.publicRelPath);
+        if (ch.delete) {
+          treeEntries.push({
+            path: repoPath,
+            mode: '100644',
+            type: 'blob',
+            sha: null,
+          });
+        } else {
+          const buf = Buffer.isBuffer(ch.buffer) ? ch.buffer : Buffer.from(ch.buffer || '');
+          const blob = await githubApiRequest(cfg, `/repos/${cfg.owner}/${cfg.repo}/git/blobs`, {
+            method: 'POST',
+            body: {
+              content: buf.toString('base64'),
+              encoding: 'base64',
+            },
+          });
+          treeEntries.push({
+            path: repoPath,
+            mode: '100644',
+            type: 'blob',
+            sha: blob.sha,
+          });
+        }
+      }
+
+      const newTree = await githubApiRequest(cfg, `/repos/${cfg.owner}/${cfg.repo}/git/trees`, {
+        method: 'POST',
+        body: {
+          base_tree: baseTreeSha,
+          tree: treeEntries,
+        },
+      });
+
+      const newCommit = await githubApiRequest(
+        cfg,
+        `/repos/${cfg.owner}/${cfg.repo}/git/commits`,
+        {
+          method: 'POST',
+          body: {
+            message,
+            tree: newTree.sha,
+            parents: [headSha],
+          },
+        }
+      );
+
+      await githubApiRequest(
+        cfg,
+        `/repos/${cfg.owner}/${cfg.repo}/git/refs/heads/${encodeURIComponent(cfg.branch)}`,
+        {
+          method: 'PATCH',
+          body: {
+            sha: newCommit.sha,
+            force: false,
+          },
+        }
+      );
+
+      const commitUrl = `https://github.com/${cfg.fullRepo}/commit/${newCommit.sha}`;
+      githubSyncState.lastSyncAt = new Date().toISOString();
+      githubSyncState.lastCommitSha = newCommit.sha;
+      githubSyncState.lastCommitUrl = commitUrl;
+      githubSyncState.lastError = null;
+
+      return {
+        enabled: true,
+        synced: true,
+        repo: cfg.fullRepo,
+        branch: cfg.branch,
+        commitSha: newCommit.sha,
+        shortSha: newCommit.sha.slice(0, 7),
+        commitUrl,
+      };
+    };
+
+    try {
+      try {
+        return await attemptCommit();
+      } catch (err) {
+        // Retry once on fast-forward race (422)
+        if (err?.status === 422) {
+          return await attemptCommit();
+        }
+        throw err;
+      }
+    } catch (err) {
+      const safeError = err?.message || 'GitHub sync failed';
+      githubSyncState.lastError = safeError;
+      return {
+        enabled: true,
+        synced: false,
+        repo: cfg.fullRepo,
+        branch: cfg.branch,
+        error: safeError,
+      };
+    }
+  });
+}
+
+async function fetchRawFileFromGitHub(publicRelPath) {
+  const cfg = getGitHubConfig();
+  if (!cfg) return null;
+  const repoPath = toRepoPath(cfg, publicRelPath);
+  const encodedPath = repoPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return githubApiRequest(
+    cfg,
+    `/repos/${cfg.owner}/${cfg.repo}/contents/${encodedPath}?ref=${encodeURIComponent(cfg.branch)}`,
+    { accept: 'application/vnd.github.raw+json' }
+  );
+}
+
+/**
+ * Hydrate catalog-index.json (and clear stale cached files for updated admin items)
+ * from GitHub so Cloud Run cold starts always reflect every live upload committed to GitHub.
+ */
+async function syncCatalogFromGitHub({ force = false } = {}) {
+  const cfg = getGitHubConfig();
+  if (!cfg) {
+    return { enabled: false, synced: false };
+  }
+
+  try {
+    await ensureStorageReady();
+    const rawBuf = await fetchRawFileFromGitHub('catalog-index.json');
+    const remoteIndex = JSON.parse(rawBuf.toString('utf8'));
+    if (!remoteIndex || !Array.isArray(remoteIndex.items)) {
+      throw new Error('GitHub public/catalog-index.json has invalid structure.');
+    }
+
+    const localIndex = await readCatalogIndex();
+    const remoteTime = Date.parse(remoteIndex.generatedAt || '') || 0;
+    const localTime = Date.parse(localIndex.generatedAt || '') || 0;
+
+    let updated = false;
+    if (force || remoteTime > localTime || remoteIndex.items.length !== localIndex.items.length) {
+      // Check if any admin-uploaded items changed so we invalidate stale local cached files
+      const localMap = new Map(localIndex.items.map((it) => [it.id, it]));
+      for (const remoteItem of remoteIndex.items) {
+        const localItem = localMap.get(remoteItem.id);
+        if (
+          remoteItem.uploadedByAdmin &&
+          (!localItem ||
+            localItem.uploadedAt !== remoteItem.uploadedAt ||
+            localItem.totalBytes !== remoteItem.totalBytes)
+        ) {
+          // If STORAGE_DIR has an outdated cached copy, pull fresh JSON from GitHub now
+          try {
+            const matBuf = await fetchRawFileFromGitHub(`materials/${remoteItem.id}.json`);
+            await fs.writeFile(path.join(STORAGE_DIR, 'materials', `${remoteItem.id}.json`), matBuf);
+          } catch {
+            // Will retry on-demand when requested
+          }
+          if (remoteItem.downloadZip) {
+            const zipBase = path.basename(remoteItem.downloadZip);
+            try {
+              const zipBuf = await fetchRawFileFromGitHub(`downloads/${zipBase}`);
+              await fs.writeFile(path.join(STORAGE_DIR, 'downloads', zipBase), zipBuf);
+            } catch {
+              // Will retry on-demand when requested
+            }
+          }
+        }
+      }
+
+      await writeJsonAtomic(path.join(STORAGE_DIR, 'catalog-index.json'), remoteIndex);
+      updated = true;
+    }
+
+    githubSyncState.lastSyncAt = new Date().toISOString();
+    githubSyncState.lastError = null;
+    return {
+      enabled: true,
+      synced: true,
+      updated,
+      repo: cfg.fullRepo,
+      branch: cfg.branch,
+      totalMaterials: remoteIndex.totalMaterials || remoteIndex.items.length,
+      totalFiles: remoteIndex.totalFiles || 0,
+      totalVerbatimFormatted: remoteIndex.totalVerbatimFormatted || '',
+    };
+  } catch (err) {
+    const safeError = err?.message || 'GitHub hydration failed';
+    githubSyncState.lastError = safeError;
+    return {
+      enabled: true,
+      synced: false,
+      repo: cfg.fullRepo,
+      branch: cfg.branch,
+      error: safeError,
+    };
+  }
+}
+
+function isSafeGitHubReadThroughPath(relativePath) {
+  return (
+    /^materials\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.json$/.test(relativePath) ||
+    /^downloads\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.zip$/.test(relativePath)
+  );
+}
+
+async function tryHydrateSingleAssetFromGitHub(relativePath) {
+  if (!getGitHubConfig() || !isSafeGitHubReadThroughPath(relativePath)) {
+    return false;
+  }
+  try {
+    await ensureStorageReady();
+    const rawBuf = await fetchRawFileFromGitHub(relativePath);
+    const targetPath = path.resolve(STORAGE_DIR, relativePath);
+    if (!targetPath.startsWith(`${STORAGE_DIR}${path.sep}`)) return false;
+    await fs.writeFile(targetPath, rawBuf);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // ================= ADMIN AUTH HELPERS =================
 
@@ -455,9 +806,11 @@ async function readCatalogIndex() {
 }
 
 async function writeJsonAtomic(targetPath, data) {
+  const serialized = `${JSON.stringify(data, null, 2)}\n`;
   const tmpPath = `${targetPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  await fs.writeFile(tmpPath, serialized, 'utf8');
   await fs.rename(tmpPath, targetPath);
+  return Buffer.from(serialized, 'utf8');
 }
 
 function recomputeCatalogStats(indexObj) {
@@ -487,8 +840,9 @@ function pickUniqueId(baseSlug, existingIds, overwrite) {
 }
 
 async function readMaterialJsonById(id) {
+  const rel = `materials/${id}.json`;
   for (const baseDir of STORAGE_DIR === PUBLIC_DIR ? [PUBLIC_DIR] : [STORAGE_DIR, PUBLIC_DIR]) {
-    const candidate = path.resolve(baseDir, 'materials', `${id}.json`);
+    const candidate = path.resolve(baseDir, rel);
     if (!candidate.startsWith(path.resolve(baseDir, 'materials') + path.sep)) continue;
     try {
       const raw = await fs.readFile(candidate, 'utf8');
@@ -496,6 +850,10 @@ async function readMaterialJsonById(id) {
     } catch {
       // Try next dir
     }
+  }
+  if (await tryHydrateSingleAssetFromGitHub(rel)) {
+    const raw = await fs.readFile(path.join(STORAGE_DIR, rel), 'utf8');
+    return JSON.parse(raw);
   }
   return null;
 }
@@ -522,7 +880,11 @@ function parseJsonBody(req, maxBytes = MAX_UPLOAD_BODY_BYTES) {
       total += chunk.length;
       if (total > maxBytes) {
         req.destroy();
-        reject(Object.assign(new Error(`Payload exceeds ${formatBytes(maxBytes)} limit.`), { status: 413 }));
+        reject(
+          Object.assign(new Error(`Payload exceeds ${formatBytes(maxBytes)} limit.`), {
+            status: 413,
+          })
+        );
         return;
       }
       chunks.push(chunk);
@@ -564,8 +926,7 @@ async function serveStaticFromDir(req, res, baseDir, relativePath, method) {
   const contentType = MIME_TYPES[ext] || 'application/octet-stream';
   const isDynamicData =
     relativePath === 'catalog-index.json' || relativePath.startsWith('materials/');
-  const cacheControl =
-    ext === '.html' || isDynamicData ? 'no-cache' : 'public, max-age=3600';
+  const cacheControl = ext === '.html' || isDynamicData ? 'no-cache' : 'public, max-age=3600';
 
   const rawBody = await fs.readFile(filePath);
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
@@ -620,9 +981,15 @@ async function handleAdminUpload(req, res) {
         .map((t) => t.trim())
         .filter(Boolean);
 
+  // If GitHub sync is active, pull latest index first so we never overwrite another instance's commits
+  if (getGitHubConfig()) {
+    await syncCatalogFromGitHub();
+  }
+
   const indexObj = await readCatalogIndex();
   const existingIds = new Set(indexObj.items.map((i) => i.id));
   const createdItems = [];
+  const githubChanges = [];
   const nowIso = new Date().toISOString();
 
   if (mode === 'bundle') {
@@ -634,7 +1001,10 @@ async function handleAdminUpload(req, res) {
     const allFiles = [];
     for (const f of filesInput) {
       if (!f?.name || typeof f.contentBase64 !== 'string') {
-        return sendJson(res, 400, { ok: false, error: 'Each file requires `name` and `contentBase64`.' });
+        return sendJson(res, 400, {
+          ok: false,
+          error: 'Each file requires `name` and `contentBase64`.',
+        });
       }
       const buf = Buffer.from(f.contentBase64, 'base64');
       const extracted = extractUploadedFileEntries(f.name, buf);
@@ -667,7 +1037,11 @@ async function handleAdminUpload(req, res) {
       uploadedAt: nowIso,
     };
 
-    await writeJsonAtomic(path.join(STORAGE_DIR, 'materials', `${id}.json`), materialRecord);
+    const matBuf = await writeJsonAtomic(
+      path.join(STORAGE_DIR, 'materials', `${id}.json`),
+      materialRecord
+    );
+    githubChanges.push({ publicRelPath: `materials/${id}.json`, buffer: matBuf });
 
     const indexEntry = {
       id,
@@ -707,7 +1081,10 @@ async function handleAdminUpload(req, res) {
   } else {
     for (const f of filesInput) {
       if (!f?.name || typeof f.contentBase64 !== 'string') {
-        return sendJson(res, 400, { ok: false, error: 'Each file requires `name` and `contentBase64`.' });
+        return sendJson(res, 400, {
+          ok: false,
+          error: 'Each file requires `name` and `contentBase64`.',
+        });
       }
       const buf = Buffer.from(f.contentBase64, 'base64');
       const extracted = extractUploadedFileEntries(f.name, buf);
@@ -722,6 +1099,7 @@ async function handleAdminUpload(req, res) {
         const zipName = `${id}.zip`;
         await fs.writeFile(path.join(STORAGE_DIR, 'downloads', zipName), extracted.zipBuffer);
         downloadZip = `downloads/${zipName}`;
+        githubChanges.push({ publicRelPath: downloadZip, buffer: extracted.zipBuffer });
       }
 
       const combinedPrompt = buildCombinedPrompt(extracted.files);
@@ -733,7 +1111,9 @@ async function handleAdminUpload(req, res) {
       const subtitle =
         (filesInput.length === 1 && subtitleInput) ||
         String(f.subtitle || '').trim() ||
-        (firstLinePreview ? firstLinePreview.slice(0, 190) : `Complete uploaded material (${formatBytes(totalBytes)}).`);
+        (firstLinePreview
+          ? firstLinePreview.slice(0, 190)
+          : `Complete uploaded material (${formatBytes(totalBytes)}).`);
 
       const materialRecord = {
         id,
@@ -755,7 +1135,11 @@ async function handleAdminUpload(req, res) {
         uploadedAt: nowIso,
       };
 
-      await writeJsonAtomic(path.join(STORAGE_DIR, 'materials', `${id}.json`), materialRecord);
+      const matBuf = await writeJsonAtomic(
+        path.join(STORAGE_DIR, 'materials', `${id}.json`),
+        materialRecord
+      );
+      githubChanges.push({ publicRelPath: `materials/${id}.json`, buffer: matBuf });
 
       const indexEntry = {
         id,
@@ -799,7 +1183,18 @@ async function handleAdminUpload(req, res) {
   }
 
   recomputeCatalogStats(indexObj);
-  await writeJsonAtomic(path.join(STORAGE_DIR, 'catalog-index.json'), indexObj);
+  const indexBuf = await writeJsonAtomic(path.join(STORAGE_DIR, 'catalog-index.json'), indexObj);
+  githubChanges.push({ publicRelPath: 'catalog-index.json', buffer: indexBuf });
+
+  const titlesSummary = createdItems
+    .slice(0, 3)
+    .map((c) => c.title)
+    .join(', ');
+  const commitMsg =
+    createdItems.length === 1
+      ? `Admin upload: ${titlesSummary}`
+      : `Admin upload (${createdItems.length} materials): ${titlesSummary}${createdItems.length > 3 ? '...' : ''}`;
+  const githubSync = await commitChangesToGitHub(commitMsg, githubChanges);
 
   return sendJson(res, 200, {
     ok: true,
@@ -807,12 +1202,16 @@ async function handleAdminUpload(req, res) {
     totalMaterials: indexObj.totalMaterials,
     totalFiles: indexObj.totalFiles,
     totalVerbatimFormatted: indexObj.totalVerbatimFormatted,
+    githubSync,
   });
 }
 
 async function handleAdminDelete(req, res, id) {
   if (!/^[a-z0-9][a-z0-9._-]{0,100}$/i.test(id)) {
     return sendJson(res, 400, { ok: false, error: 'Invalid material ID.' });
+  }
+  if (getGitHubConfig()) {
+    await syncCatalogFromGitHub();
   }
   const indexObj = await readCatalogIndex();
   const idx = indexObj.items.findIndex((it) => it.id === id);
@@ -821,14 +1220,22 @@ async function handleAdminDelete(req, res, id) {
   }
   const [removed] = indexObj.items.splice(idx, 1);
   recomputeCatalogStats(indexObj);
-  await writeJsonAtomic(path.join(STORAGE_DIR, 'catalog-index.json'), indexObj);
+  const indexBuf = await writeJsonAtomic(path.join(STORAGE_DIR, 'catalog-index.json'), indexObj);
+
+  const githubChanges = [
+    { publicRelPath: 'catalog-index.json', buffer: indexBuf },
+    { publicRelPath: `materials/${id}.json`, delete: true },
+  ];
 
   const matPath = path.join(STORAGE_DIR, 'materials', `${id}.json`);
   await fs.rm(matPath, { force: true });
   if (removed.uploadedByAdmin && removed.downloadZip) {
     const zipBase = path.basename(removed.downloadZip);
     await fs.rm(path.join(STORAGE_DIR, 'downloads', zipBase), { force: true });
+    githubChanges.push({ publicRelPath: `downloads/${zipBase}`, delete: true });
   }
+
+  const githubSync = await commitChangesToGitHub(`Admin delete: ${id}`, githubChanges);
 
   return sendJson(res, 200, {
     ok: true,
@@ -836,6 +1243,7 @@ async function handleAdminDelete(req, res, id) {
     totalMaterials: indexObj.totalMaterials,
     totalFiles: indexObj.totalFiles,
     totalVerbatimFormatted: indexObj.totalVerbatimFormatted,
+    githubSync,
   });
 }
 
@@ -873,7 +1281,12 @@ async function handleAdminImportBackup(req, res) {
     return sendJson(res, 400, { ok: false, error: 'Backup JSON contains no materials.' });
   }
 
+  if (getGitHubConfig()) {
+    await syncCatalogFromGitHub();
+  }
+
   const indexObj = await readCatalogIndex();
+  const githubChanges = [];
   let restored = 0;
 
   for (const rec of records) {
@@ -882,7 +1295,11 @@ async function handleAdminImportBackup(req, res) {
     if (!entry?.id || !mat?.id || !/^[a-z0-9][a-z0-9._-]{0,100}$/i.test(entry.id)) continue;
     entry.uploadedByAdmin = true;
     mat.uploadedByAdmin = true;
-    await writeJsonAtomic(path.join(STORAGE_DIR, 'materials', `${entry.id}.json`), mat);
+    const matBuf = await writeJsonAtomic(
+      path.join(STORAGE_DIR, 'materials', `${entry.id}.json`),
+      mat
+    );
+    githubChanges.push({ publicRelPath: `materials/${entry.id}.json`, buffer: matBuf });
     const existingIdx = indexObj.items.findIndex((i) => i.id === entry.id);
     if (existingIdx !== -1) {
       indexObj.items[existingIdx] = entry;
@@ -893,7 +1310,13 @@ async function handleAdminImportBackup(req, res) {
   }
 
   recomputeCatalogStats(indexObj);
-  await writeJsonAtomic(path.join(STORAGE_DIR, 'catalog-index.json'), indexObj);
+  const indexBuf = await writeJsonAtomic(path.join(STORAGE_DIR, 'catalog-index.json'), indexObj);
+  githubChanges.push({ publicRelPath: 'catalog-index.json', buffer: indexBuf });
+
+  const githubSync = await commitChangesToGitHub(
+    `Admin backup restore (${restored} materials)`,
+    githubChanges
+  );
 
   return sendJson(res, 200, {
     ok: true,
@@ -901,6 +1324,7 @@ async function handleAdminImportBackup(req, res) {
     totalMaterials: indexObj.totalMaterials,
     totalFiles: indexObj.totalFiles,
     totalVerbatimFormatted: indexObj.totalVerbatimFormatted,
+    githubSync,
   });
 }
 
@@ -921,7 +1345,12 @@ const server = http.createServer(async (req, res) => {
   try {
     if (pathname === '/healthz' && (method === 'GET' || method === 'HEAD')) {
       const payload = Buffer.from(
-        JSON.stringify({ ok: true, mode: 'static+admin-upload', apiCalls: false })
+        JSON.stringify({
+          ok: true,
+          mode: 'static+admin-upload',
+          githubSyncEnabled: Boolean(getGitHubConfig()),
+          aiApiCalls: false,
+        })
       );
       res.writeHead(200, {
         ...SECURITY_HEADERS,
@@ -937,7 +1366,10 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/admin/status' && method === 'GET') {
       const configured = Boolean(getAdminPassword());
       const authenticated = configured && isAdminAuthenticated(req);
+      const ghCfg = getGitHubConfig();
       let uploadedItems = [];
+      let githubInfo = { enabled: Boolean(ghCfg) };
+
       if (authenticated) {
         const indexObj = await readCatalogIndex();
         uploadedItems = indexObj.items
@@ -951,13 +1383,26 @@ const server = http.createServer(async (req, res) => {
             sizeFormatted: i.sizeFormatted,
             uploadedAt: i.uploadedAt || null,
           }));
+        githubInfo = ghCfg
+          ? {
+              enabled: true,
+              repo: ghCfg.fullRepo,
+              branch: ghCfg.branch,
+              lastSyncAt: githubSyncState.lastSyncAt,
+              lastCommitSha: githubSyncState.lastCommitSha,
+              lastCommitUrl: githubSyncState.lastCommitUrl,
+              lastError: githubSyncState.lastError,
+            }
+          : { enabled: false };
       }
+
       return sendJson(res, 200, {
         ok: true,
         configured,
         authenticated,
         uploadedItems,
         persistentVolumeConfigured: Boolean(process.env.DATA_DIR),
+        githubSync: githubInfo,
       });
     }
 
@@ -976,7 +1421,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(
           res,
           429,
-          { ok: false, error: `Too many failed login attempts. Try again in ${rate.retryAfterSec}s.` },
+          {
+            ok: false,
+            error: `Too many failed login attempts. Try again in ${rate.retryAfterSec}s.`,
+          },
           { 'Retry-After': String(rate.retryAfterSec) }
         );
       }
@@ -1014,6 +1462,17 @@ const server = http.createServer(async (req, res) => {
         { ok: true, authenticated: false },
         { 'Set-Cookie': `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0` }
       );
+    }
+
+    if (pathname === '/api/admin/sync-github' && method === 'POST') {
+      if (!getAdminPassword() || !isAdminAuthenticated(req)) {
+        return sendJson(res, 401, { ok: false, error: 'Administrator authentication required.' });
+      }
+      const syncResult = await syncCatalogFromGitHub({ force: true });
+      return sendJson(res, syncResult.synced || !syncResult.enabled ? 200 : 502, {
+        ok: syncResult.synced,
+        ...syncResult,
+      });
     }
 
     if (pathname === '/api/admin/upload' && method === 'POST') {
@@ -1078,6 +1537,12 @@ const server = http.createServer(async (req, res) => {
       if (outcome === 'served') return;
     }
 
+    // Read-through cache from GitHub for newly uploaded materials/zips after a Cloud Run cold start
+    if (await tryHydrateSingleAssetFromGitHub(relativePath)) {
+      const hydratedOutcome = await serveStaticFromDir(req, res, STORAGE_DIR, relativePath, method);
+      if (hydratedOutcome === 'served') return;
+    }
+
     if (!path.extname(pathname)) {
       const fallbackOutcome = await serveStaticFromDir(req, res, PUBLIC_DIR, 'index.html', method);
       if (fallbackOutcome === 'served') return;
@@ -1092,6 +1557,23 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  const adminState = getAdminPassword() ? 'admin-uploads ENABLED' : 'admin-uploads LOCKED (set ADMIN_PASSWORD)';
-  console.log(`Static site listening on http://${HOST}:${PORT} (${adminState}, zero external API calls)`);
+  const adminState = getAdminPassword()
+    ? 'admin-uploads ENABLED'
+    : 'admin-uploads LOCKED (set ADMIN_PASSWORD)';
+  const ghCfg = getGitHubConfig();
+  const ghState = ghCfg ? `github-sync ENABLED (${ghCfg.fullRepo}@${ghCfg.branch})` : 'github-sync OFF';
+  console.log(`Static site listening on http://${HOST}:${PORT} (${adminState}, ${ghState}, zero AI API calls)`);
+
+  // Hydrate latest catalog from GitHub in the background on startup (survives Cloud Run restarts)
+  if (ghCfg) {
+    syncCatalogFromGitHub().then((res) => {
+      if (res.synced) {
+        console.log(
+          `GitHub startup sync OK (${ghCfg.fullRepo}@${ghCfg.branch}, updated=${res.updated}, materials=${res.totalMaterials})`
+        );
+      } else if (res.error) {
+        console.error(`GitHub startup sync warning: ${res.error}`);
+      }
+    });
+  }
 });
