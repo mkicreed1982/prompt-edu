@@ -1,0 +1,17 @@
+{
+  "name": "agentvault-static-site",
+  "version": "1.0.0",
+  "description": "Static AgentVault Pro landing & catalog page packaged for Google AI Studio / Cloud Run (zero AI API calls, zero dependencies)",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "node -e \"console.log('Static site ready in ./public (no build step required)')\""
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

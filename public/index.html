@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentVault Open — Complete AI Skills, Persona Profiles &amp; AI Setups</title>
+  <meta name="description" content="100% complete, untruncated library of 90 AI Skills, 43 Expert Persona Profiles, AI Setups, Multi-Module Toolkits &amp; SDKs — free to inspect, copy, and download with zero API usage." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#top" class="brand">
+        <span class="brand-mark" aria-hidden="true">◈</span>
+        <span>
+          <strong class="brand-title">AgentVault <span>Open</span></strong>
+          <small class="brand-sub">100% Complete Source Library • Zero Truncation • Zero API Calls</small>
+        </span>
+      </a>
+
+      <div class="header-controls">
+        <label class="format-picker" title="Default download extension when saving full prompt text">
+          <span>Default download:</span>
+          <select id="downloadExtSelect" aria-label="Default download format">
+            <option value=".prompt" selected>.prompt</option>
+            <option value=".md">.md</option>
+            <option value=".txt">.txt</option>
+            <option value="original">Original extension</option>
+          </select>
+        </label>
+        <button id="themeToggleBtn" class="btn btn-ghost btn-sm" type="button" aria-label="Toggle Light/Dark Theme">
+          Theme
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="hero-pill">
+          <span class="dot"></span>
+          <span>100% Full Verbatim Content • Every Module, Prompt, Persona JSON &amp; SDK File Included</span>
+        </div>
+        <h1>Free AI Skills, Persona Profiles &amp; Production AI Setups</h1>
+        <p class="hero-lead">
+          Browse, inspect, copy, and download the <strong>entire untruncated source material</strong> for every prompt,
+          multi-module skill toolkit, expert mental model JSON, and agent setup — served statically with zero paywall and zero API consumption.
+        </p>
+
+        <div class="stats-strip" id="statsStrip">
+          <div class="stat-card">
+            <strong id="statMaterials">90</strong>
+            <span>Complete Materials</span>
+          </div>
+          <div class="stat-card">
+            <strong id="statFiles">330</strong>
+            <span>Verbatim Source Files</span>
+          </div>
+          <div class="stat-card">
+            <strong id="statSize">3.82 MB</strong>
+            <span>Full Uncompressed Text</span>
+          </div>
+          <div class="stat-card">
+            <strong>100%</strong>
+            <span>Zero Truncation</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="library-section">
+      <div class="container">
+        <div class="kind-tabs" id="kindTabs" role="tablist" aria-label="Filter by Material Type"></div>
+
+        <div class="toolbar">
+          <div class="search-wrap">
+            <input
+              id="searchInput"
+              type="search"
+              placeholder="Search 90 materials by title, author, topic, file name, or tag (e.g. Hormozi, Socratic, MCP, Hooks, Antigravity)..."
+              autocomplete="off"
+            />
+          </div>
+
+          <div class="toolbar-selects">
+            <select id="categorySelect" aria-label="Filter by Category">
+              <option value="ALL">All Categories</option>
+            </select>
+            <select id="difficultySelect" aria-label="Filter by Difficulty">
+              <option value="ALL">All Levels</option>
+              <option value="Beginner">Beginner</option>
+              <option value="Intermediate">Intermediate</option>
+              <option value="Advanced">Advanced</option>
+            </select>
+            <select id="sortSelect" aria-label="Sort Materials">
+              <option value="featured">Sort: Featured First</option>
+              <option value="size-desc">Sort: Largest Content</option>
+              <option value="files-desc">Sort: Most Files</option>
+              <option value="title-asc">Sort: A → Z</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="results-bar">
+          <div id="resultsSummary">Loading complete materials index...</div>
+          <div class="results-hint">Click any card to read <strong>100% of every file</strong> or download immediately.</div>
+        </div>
+
+        <div id="materialsGrid" class="materials-grid" aria-live="polite"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Full Verbatim Material Inspector Modal -->
+  <div id="materialModal" class="modal-backdrop" hidden>
+    <div class="modal-shell" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-header">
+        <div class="modal-heading">
+          <div class="modal-badges" id="modalBadges"></div>
+          <h2 id="modalTitle">Material</h2>
+          <p id="modalSubtitle" class="modal-subtitle"></p>
+        </div>
+        <button id="closeModalBtn" class="modal-close" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <div class="modal-actions-bar">
+        <div class="modal-completeness" id="modalCompleteness">Loading...</div>
+        <div class="modal-action-buttons">
+          <button id="copyActiveBtn" class="btn btn-secondary btn-sm" type="button">Copy Shown Text</button>
+          <button id="copyAllBtn" class="btn btn-secondary btn-sm" type="button">Copy Full Prompt</button>
+          <button id="downloadActiveBtn" class="btn btn-ghost btn-sm" type="button" hidden>Download This File</button>
+          <button id="downloadPromptBtn" class="btn btn-primary btn-sm" type="button">Download Full .prompt</button>
+          <a id="downloadZipLink" class="btn btn-success btn-sm" href="#" download hidden>Download Original .zip</a>
+        </div>
+      </div>
+
+      <div class="modal-workspace" id="modalWorkspace">
+        <aside class="file-sidebar" id="fileSidebar" hidden>
+          <div class="file-sidebar-head">
+            <strong id="fileSidebarTitle">Included Files</strong>
+            <input id="fileFilterInput" type="search" placeholder="Filter files..." />
+          </div>
+          <div class="file-list" id="fileList"></div>
+        </aside>
+
+        <div class="viewer-pane">
+          <div class="viewer-meta" id="viewerMeta"></div>
+          <pre id="viewerCode" class="viewer-code">Loading full verbatim content...</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
