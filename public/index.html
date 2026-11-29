@@ -39,6 +39,15 @@
   </header>
 
   <main id="top">
+    <section class="disclaimer-banner" role="alert" aria-label="Educational and Testing Disclaimer">
+      <div class="container disclaimer-banner-inner">
+        <span class="disclaimer-icon" aria-hidden="true">⚠️</span>
+        <p>
+          <strong>IMPORTANT DISCLAIMER:</strong> ALL MATERIALS ON THIS WEBSITE ARE STRICTLY <strong>EDUCATIONAL</strong>, ARE <strong>NOT FINANCIAL ADVICE</strong>, AND ALL PROMPTS ARE PROVIDED <strong>FOR TESTING PURPOSES ONLY</strong>.
+        </p>
+      </div>
+    </section>
+
     <section class="hero">
       <div class="container">
         <div class="hero-pill">
@@ -115,6 +124,28 @@
     </section>
   </main>
 
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-attribution">
+        <h3>Sources &amp; Attribution</h3>
+        <p>
+          Some materials, workflows, and prompts in this library come from
+          <a href="https://whop.com/machines-lab" target="_blank" rel="noopener noreferrer">Whop Real-Times AI Ops (whop.com/machines-lab)</a>,
+          <a href="https://x.com/chaos_fawdaa" target="_blank" rel="noopener noreferrer">X (@chaos_fawdaa)</a>,
+          and open-source Telegram channels.
+        </p>
+        <p class="footer-note">
+          All materials are educational, not financial advice, and prompts are provided strictly for testing purposes.
+        </p>
+      </div>
+      <div class="footer-admin-area">
+        <button id="openAdminBtn" class="btn btn-ghost btn-sm" type="button" title="Administrator Upload Console (Ctrl+Shift+A)">
+          Admin Upload Console
+        </button>
+      </div>
+    </div>
+  </footer>
+
   <!-- Full Verbatim Material Inspector Modal -->
   <div id="materialModal" class="modal-backdrop" hidden>
     <div class="modal-shell" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
@@ -151,6 +182,146 @@
           <div class="viewer-meta" id="viewerMeta"></div>
           <pre id="viewerCode" class="viewer-code">Loading full verbatim content...</pre>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Administrator-Only Multi-Upload Console Modal -->
+  <div id="adminModal" class="modal-backdrop" hidden>
+    <div class="modal-shell modal-shell-admin" role="dialog" aria-modal="true" aria-labelledby="adminModalTitle">
+      <div class="modal-header">
+        <div class="modal-heading">
+          <div class="modal-badges">
+            <span class="badge">ADMINISTRATOR ONLY</span>
+            <span class="badge badge-skill" id="adminAuthStateBadge">Locked</span>
+          </div>
+          <h2 id="adminModalTitle">Administrator Material Upload Console</h2>
+          <p class="modal-subtitle">
+            Private owner-only console to upload multiple materials repeatedly without affecting public visitors or consuming any AI API credits.
+          </p>
+        </div>
+        <button id="closeAdminModalBtn" class="modal-close" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <div class="admin-body" id="adminModalBody">
+        <!-- Login View -->
+        <section id="adminLoginPanel" class="admin-card">
+          <h3>Administrator Sign In</h3>
+          <p id="adminConfigHint" class="admin-muted">
+            Enter your server <code>ADMIN_PASSWORD</code> to unlock private batch uploads.
+          </p>
+          <form id="adminLoginForm" class="admin-login-form">
+            <input
+              id="adminPasswordInput"
+              type="password"
+              placeholder="Enter ADMIN_PASSWORD..."
+              autocomplete="current-password"
+              required
+            />
+            <button type="submit" class="btn btn-primary">Sign In as Administrator</button>
+          </form>
+          <p id="adminLoginError" class="admin-error" hidden></p>
+        </section>
+
+        <!-- Authenticated Multi-Upload Workspace -->
+        <section id="adminWorkspacePanel" hidden>
+          <div class="admin-topbar">
+            <div id="adminStorageNotice" class="admin-storage-pill"></div>
+            <div class="admin-topbar-actions">
+              <a class="btn btn-secondary btn-sm" href="./api/admin/export" download>Export Uploads Backup (.json)</a>
+              <label class="btn btn-secondary btn-sm admin-restore-label">
+                Restore Backup (.json)
+                <input id="adminRestoreInput" type="file" accept=".json" hidden />
+              </label>
+              <button id="adminLogoutBtn" class="btn btn-ghost btn-sm" type="button">Sign Out</button>
+            </div>
+          </div>
+
+          <div class="admin-card">
+            <h3>Upload New Materials (Supports Multiple Files &amp; Unlimited Batches)</h3>
+            <div id="adminDropzone" class="admin-dropzone" tabindex="0">
+              <strong>Drag &amp; drop one or more files here, or click to browse</strong>
+              <span>Supports <code>.prompt</code>, <code>.md</code>, <code>.txt</code>, <code>.json</code>, <code>.zip</code> (auto-unpacked!), <code>.docx</code>, and source code files (up to 32 MB per batch).</span>
+              <input
+                id="adminFileInput"
+                type="file"
+                multiple
+                accept=".prompt,.md,.txt,.json,.zip,.docx,.py,.ts,.tsx,.js,.mjs,.css,.html,.yaml,.yml,.csv,.mdc"
+                hidden
+              />
+            </div>
+
+            <div id="adminQueuedList" class="admin-queued-list" hidden></div>
+
+            <form id="adminUploadForm" class="admin-form-grid">
+              <label>
+                <span>Upload Mode</span>
+                <select id="adminUploadMode">
+                  <option value="separate" selected>Each file as its own material (Batch)</option>
+                  <option value="bundle">Combine all queued files into 1 multi-file pack</option>
+                </select>
+              </label>
+
+              <label>
+                <span>Material Type</span>
+                <select id="adminUploadKind">
+                  <option value="AI Setup">AI Setup</option>
+                  <option value="Skill">Skill</option>
+                  <option value="Persona Profile">Persona Profile</option>
+                  <option value="Collection & SDK">Collection &amp; SDK</option>
+                </select>
+              </label>
+
+              <label>
+                <span>Category</span>
+                <input id="adminUploadCategory" type="text" value="Admin Uploads" placeholder="e.g. Finance & Accounting AI" />
+              </label>
+
+              <label>
+                <span>Difficulty</span>
+                <select id="adminUploadDifficulty">
+                  <option value="Beginner">Beginner</option>
+                  <option value="Intermediate" selected>Intermediate</option>
+                  <option value="Advanced">Advanced</option>
+                  <option value="All Levels">All Levels</option>
+                </select>
+              </label>
+
+              <label class="span-2">
+                <span>Custom Title (optional for single file / required name for combined pack)</span>
+                <input id="adminUploadTitle" type="text" placeholder="Leave blank to auto-name from each filename" />
+              </label>
+
+              <label class="span-2">
+                <span>Description / Subtitle (optional)</span>
+                <input id="adminUploadSubtitle" type="text" placeholder="Leave blank to auto-extract summary from content" />
+              </label>
+
+              <label class="span-2">
+                <span>Tags (comma-separated, optional)</span>
+                <input id="adminUploadTags" type="text" placeholder="e.g. Prompt Engineering, Testing, Claude Code" />
+              </label>
+
+              <label class="admin-checkbox span-2">
+                <input id="adminUploadOverwrite" type="checkbox" />
+                <span>Overwrite existing material if ID matches (leave unchecked to always keep both)</span>
+              </label>
+
+              <div class="admin-form-actions span-2">
+                <button id="adminClearQueueBtn" type="button" class="btn btn-ghost">Clear Queue</button>
+                <button id="adminSubmitUploadBtn" type="submit" class="btn btn-success">
+                  Upload Queued Materials Now
+                </button>
+              </div>
+            </form>
+            <div id="adminUploadStatus" class="admin-status-msg" hidden></div>
+          </div>
+
+          <div class="admin-card">
+            <h3 id="adminUploadedHeading">Admin-Uploaded Materials (0)</h3>
+            <div id="adminUploadedList" class="admin-uploaded-list"></div>
+          </div>
+        </section>
       </div>
     </div>
   </div>

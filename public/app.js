@@ -1,4 +1,4 @@
-// AgentVault Open — 100% Complete Verbatim Material Library (Zero AI API calls)
+// AgentVault Open — 100% Complete Verbatim Material Library + Admin-Only Multi-Upload (Zero AI API calls)
 
 const state = {
   items: [],
@@ -13,6 +13,13 @@ const state = {
   activeMaterial: null,
   activeFileIndex: -1, // -1 = Combined Full Prompt, 0..N-1 = individual file
   fileFilter: '',
+  admin: {
+    configured: false,
+    authenticated: false,
+    persistentVolumeConfigured: false,
+    uploadedItems: [],
+    queuedFiles: [],
+  },
 };
 
 const els = {
@@ -46,6 +53,37 @@ const els = {
   viewerMeta: document.getElementById('viewerMeta'),
   viewerCode: document.getElementById('viewerCode'),
   toastContainer: document.getElementById('toastContainer'),
+  // Admin Console elements
+  openAdminBtn: document.getElementById('openAdminBtn'),
+  adminModal: document.getElementById('adminModal'),
+  closeAdminModalBtn: document.getElementById('closeAdminModalBtn'),
+  adminAuthStateBadge: document.getElementById('adminAuthStateBadge'),
+  adminLoginPanel: document.getElementById('adminLoginPanel'),
+  adminWorkspacePanel: document.getElementById('adminWorkspacePanel'),
+  adminConfigHint: document.getElementById('adminConfigHint'),
+  adminLoginForm: document.getElementById('adminLoginForm'),
+  adminPasswordInput: document.getElementById('adminPasswordInput'),
+  adminLoginError: document.getElementById('adminLoginError'),
+  adminStorageNotice: document.getElementById('adminStorageNotice'),
+  adminRestoreInput: document.getElementById('adminRestoreInput'),
+  adminLogoutBtn: document.getElementById('adminLogoutBtn'),
+  adminDropzone: document.getElementById('adminDropzone'),
+  adminFileInput: document.getElementById('adminFileInput'),
+  adminQueuedList: document.getElementById('adminQueuedList'),
+  adminUploadForm: document.getElementById('adminUploadForm'),
+  adminUploadMode: document.getElementById('adminUploadMode'),
+  adminUploadKind: document.getElementById('adminUploadKind'),
+  adminUploadCategory: document.getElementById('adminUploadCategory'),
+  adminUploadDifficulty: document.getElementById('adminUploadDifficulty'),
+  adminUploadTitle: document.getElementById('adminUploadTitle'),
+  adminUploadSubtitle: document.getElementById('adminUploadSubtitle'),
+  adminUploadTags: document.getElementById('adminUploadTags'),
+  adminUploadOverwrite: document.getElementById('adminUploadOverwrite'),
+  adminClearQueueBtn: document.getElementById('adminClearQueueBtn'),
+  adminSubmitUploadBtn: document.getElementById('adminSubmitUploadBtn'),
+  adminUploadStatus: document.getElementById('adminUploadStatus'),
+  adminUploadedHeading: document.getElementById('adminUploadedHeading'),
+  adminUploadedList: document.getElementById('adminUploadedList'),
 };
 
 function escapeHtml(value) {
@@ -71,7 +109,7 @@ function showToast(message) {
   setTimeout(() => {
     node.style.opacity = '0';
     setTimeout(() => node.remove(), 220);
-  }, 3200);
+  }, 3400);
 }
 
 function kindBadgeClass(kind) {
@@ -104,11 +142,24 @@ function triggerTextDownload(filename, content) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function fetchMaterial(item) {
-  if (state.materialCache.has(item.id)) {
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx !== -1 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function fetchMaterial(item, { bypassCache = false } = {}) {
+  if (!bypassCache && state.materialCache.has(item.id)) {
     return state.materialCache.get(item.id);
   }
-  const res = await fetch(`./${item.materialUrl}`);
+  const res = await fetch(`./${item.materialUrl}?t=${Date.now()}`, { cache: 'no-store' });
   if (!res.ok) {
     throw new Error(`Failed to load ${item.materialUrl} (HTTP ${res.status})`);
   }
@@ -118,6 +169,7 @@ async function fetchMaterial(item) {
 }
 
 function populateCategoryOptions() {
+  const previous = state.selectedCategory;
   const categories = [...new Set(state.items.map((it) => it.category))].sort((a, b) =>
     a.localeCompare(b)
   );
@@ -125,6 +177,12 @@ function populateCategoryOptions() {
     `<option value="ALL">All Categories (${categories.length})</option>`,
     ...categories.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`),
   ].join('');
+  if (previous !== 'ALL' && categories.includes(previous)) {
+    els.categorySelect.value = previous;
+  } else {
+    state.selectedCategory = 'ALL';
+    els.categorySelect.value = 'ALL';
+  }
 }
 
 function renderKindTabs() {
@@ -173,6 +231,9 @@ function getFilteredItems() {
     list.sort((a, b) => a.title.localeCompare(b.title));
   } else {
     list.sort((a, b) => {
+      if (Boolean(a.uploadedByAdmin) !== Boolean(b.uploadedByAdmin)) {
+        return a.uploadedByAdmin ? -1 : 1;
+      }
       if (a.featured !== b.featured) return a.featured ? -1 : 1;
       return a.title.localeCompare(b.title);
     });
@@ -341,6 +402,132 @@ function closeMaterialModal() {
   document.body.style.overflow = '';
 }
 
+// ================= ADMINISTRATOR-ONLY MULTI-UPLOAD CONSOLE =================
+
+async function refreshCatalogIndex() {
+  state.materialCache.clear();
+  const res = await fetch(`./catalog-index.json?t=${Date.now()}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  state.items = data.items || [];
+  state.stats = data;
+
+  els.statMaterials.textContent = String(data.totalMaterials || state.items.length);
+  els.statFiles.textContent = String(data.totalFiles || 0);
+  els.statSize.textContent = data.totalVerbatimFormatted || '';
+
+  populateCategoryOptions();
+  renderKindTabs();
+  renderGrid();
+}
+
+function renderAdminQueue() {
+  const queue = state.admin.queuedFiles;
+  if (queue.length === 0) {
+    els.adminQueuedList.hidden = true;
+    els.adminQueuedList.innerHTML = '';
+    return;
+  }
+  els.adminQueuedList.hidden = false;
+  els.adminQueuedList.innerHTML = queue
+    .map(
+      (file, idx) => `
+      <div class="admin-queued-item">
+        <span><strong>${escapeHtml(file.name)}</strong> <small>(${formatBytes(file.size)})</small></span>
+        <button type="button" class="btn btn-ghost btn-sm" data-remove-queue="${idx}">Remove</button>
+      </div>
+    `
+    )
+    .join('');
+}
+
+function renderAdminUploadedList() {
+  const list = state.admin.uploadedItems || [];
+  els.adminUploadedHeading.textContent = `Admin-Uploaded Materials (${list.length})`;
+  if (list.length === 0) {
+    els.adminUploadedList.innerHTML = `<div class="admin-muted">No materials uploaded via the Admin Console yet. Drop files above to add your first batch.</div>`;
+    return;
+  }
+  els.adminUploadedList.innerHTML = list
+    .map(
+      (it) => `
+      <div class="admin-uploaded-row">
+        <div>
+          <strong>${escapeHtml(it.title)}</strong>
+          <div style="font-size:11.5px;color:var(--text-muted);">
+            ${escapeHtml(it.kind)} · ${escapeHtml(it.category)} · ${it.fileCount} file(s) · ${escapeHtml(it.sizeFormatted)}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-secondary btn-sm" data-admin-view="${escapeHtml(it.id)}">View</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-admin-delete="${escapeHtml(it.id)}">Delete</button>
+        </div>
+      </div>
+    `
+    )
+    .join('');
+}
+
+function renderAdminState() {
+  if (state.admin.authenticated) {
+    els.adminAuthStateBadge.textContent = 'Signed In';
+    els.adminLoginPanel.hidden = true;
+    els.adminWorkspacePanel.hidden = false;
+    els.adminStorageNotice.textContent = state.admin.persistentVolumeConfigured
+      ? 'Storage: Persistent DATA_DIR volume active'
+      : 'Storage: Live server disk (export backup or commit locally for Cloud Run persistence)';
+    renderAdminQueue();
+    renderAdminUploadedList();
+  } else {
+    els.adminAuthStateBadge.textContent = state.admin.configured ? 'Locked' : 'Not Configured';
+    els.adminLoginPanel.hidden = false;
+    els.adminWorkspacePanel.hidden = true;
+    els.adminConfigHint.innerHTML = state.admin.configured
+      ? 'Enter your server <code>ADMIN_PASSWORD</code> to unlock private multi-batch uploads.'
+      : 'Administrator uploads are locked because <code>ADMIN_PASSWORD</code> is not set on the server. Set <code>ADMIN_PASSWORD</code> in Cloud Run environment variables (or PowerShell locally) and reload.';
+  }
+}
+
+async function refreshAdminStatus() {
+  try {
+    const res = await fetch('./api/admin/status', { credentials: 'same-origin', cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.admin.configured = Boolean(data.configured);
+    state.admin.authenticated = Boolean(data.authenticated);
+    state.admin.persistentVolumeConfigured = Boolean(data.persistentVolumeConfigured);
+    state.admin.uploadedItems = data.uploadedItems || [];
+  } catch {
+    state.admin.configured = false;
+    state.admin.authenticated = false;
+    state.admin.uploadedItems = [];
+  }
+  renderAdminState();
+}
+
+async function openAdminModal() {
+  els.adminLoginError.hidden = true;
+  els.adminUploadStatus.hidden = true;
+  els.adminModal.hidden = false;
+  document.body.style.overflow = 'hidden';
+  await refreshAdminStatus();
+  if (!state.admin.authenticated) {
+    els.adminPasswordInput.focus();
+  }
+}
+
+function closeAdminModal() {
+  els.adminModal.hidden = true;
+  document.body.style.overflow = '';
+}
+
+function queueFiles(fileList) {
+  for (const f of Array.from(fileList || [])) {
+    state.admin.queuedFiles.push(f);
+  }
+  renderAdminQueue();
+}
+
 function initTheme() {
   const saved = localStorage.getItem('av_open_theme');
   if (saved === 'light' || saved === 'dark') {
@@ -464,8 +651,195 @@ function bindEvents() {
   els.modal.addEventListener('click', (e) => {
     if (e.target === els.modal) closeMaterialModal();
   });
+
+  // Admin Console events
+  els.openAdminBtn.addEventListener('click', openAdminModal);
+  els.closeAdminModalBtn.addEventListener('click', closeAdminModal);
+  els.adminModal.addEventListener('click', (e) => {
+    if (e.target === els.adminModal) closeAdminModal();
+  });
+
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !els.modal.hidden) closeMaterialModal();
+    if (e.key === 'Escape') {
+      if (!els.modal.hidden) closeMaterialModal();
+      if (!els.adminModal.hidden) closeAdminModal();
+    }
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      openAdminModal();
+    }
+  });
+
+  els.adminLoginForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    els.adminLoginError.hidden = true;
+    const password = els.adminPasswordInput.value;
+    try {
+      const res = await fetch('./api/admin/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        els.adminLoginError.textContent = data.error || 'Authentication failed.';
+        els.adminLoginError.hidden = false;
+        return;
+      }
+      els.adminPasswordInput.value = '';
+      await refreshAdminStatus();
+      showToast('Signed in as Administrator.');
+    } catch (err) {
+      els.adminLoginError.textContent = err.message || 'Network error.';
+      els.adminLoginError.hidden = false;
+    }
+  });
+
+  els.adminLogoutBtn.addEventListener('click', async () => {
+    await fetch('./api/admin/logout', { method: 'POST', credentials: 'same-origin' });
+    state.admin.queuedFiles = [];
+    await refreshAdminStatus();
+    showToast('Signed out of Administrator console.');
+  });
+
+  els.adminDropzone.addEventListener('click', () => els.adminFileInput.click());
+  els.adminDropzone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      els.adminFileInput.click();
+    }
+  });
+  els.adminDropzone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    els.adminDropzone.classList.add('dragover');
+  });
+  els.adminDropzone.addEventListener('dragleave', () => {
+    els.adminDropzone.classList.remove('dragover');
+  });
+  els.adminDropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    els.adminDropzone.classList.remove('dragover');
+    queueFiles(e.dataTransfer?.files);
+  });
+  els.adminFileInput.addEventListener('change', (e) => {
+    queueFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  els.adminQueuedList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-remove-queue]');
+    if (!btn) return;
+    state.admin.queuedFiles.splice(Number(btn.dataset.removeQueue), 1);
+    renderAdminQueue();
+  });
+
+  els.adminClearQueueBtn.addEventListener('click', () => {
+    state.admin.queuedFiles = [];
+    renderAdminQueue();
+  });
+
+  els.adminUploadForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (state.admin.queuedFiles.length === 0) {
+      showToast('Drop or select at least one file first.');
+      return;
+    }
+    els.adminSubmitUploadBtn.disabled = true;
+    els.adminSubmitUploadBtn.textContent = 'Uploading...';
+    els.adminUploadStatus.hidden = true;
+
+    try {
+      const filesPayload = [];
+      for (const file of state.admin.queuedFiles) {
+        const contentBase64 = await readFileAsBase64(file);
+        filesPayload.push({ name: file.name, contentBase64 });
+      }
+
+      const res = await fetch('./api/admin/upload', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: els.adminUploadMode.value,
+          kind: els.adminUploadKind.value,
+          category: els.adminUploadCategory.value,
+          difficulty: els.adminUploadDifficulty.value,
+          title: els.adminUploadTitle.value,
+          subtitle: els.adminUploadSubtitle.value,
+          tags: els.adminUploadTags.value,
+          overwrite: els.adminUploadOverwrite.checked,
+          files: filesPayload,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `Upload failed (HTTP ${res.status})`);
+      }
+
+      state.admin.queuedFiles = [];
+      els.adminUploadTitle.value = '';
+      els.adminUploadSubtitle.value = '';
+      renderAdminQueue();
+
+      await Promise.all([refreshCatalogIndex(), refreshAdminStatus()]);
+
+      els.adminUploadStatus.textContent = `Uploaded ${data.uploaded.length} material(s)! Library now has ${data.totalMaterials} materials (${data.totalFiles} files, ${data.totalVerbatimFormatted}). You can drop more files to upload another batch anytime.`;
+      els.adminUploadStatus.hidden = false;
+      showToast(`Uploaded ${data.uploaded.length} material(s) successfully!`);
+    } catch (err) {
+      showToast(`Upload error: ${err.message}`);
+    } finally {
+      els.adminSubmitUploadBtn.disabled = false;
+      els.adminSubmitUploadBtn.textContent = 'Upload Queued Materials Now';
+    }
+  });
+
+  els.adminUploadedList.addEventListener('click', async (e) => {
+    const viewBtn = e.target.closest('[data-admin-view]');
+    if (viewBtn) {
+      closeAdminModal();
+      openMaterialModal(viewBtn.dataset.adminView);
+      return;
+    }
+    const delBtn = e.target.closest('[data-admin-delete]');
+    if (!delBtn) return;
+    const id = delBtn.dataset.adminDelete;
+    if (!window.confirm(`Delete material "${id}" from the library?`)) return;
+    try {
+      const res = await fetch(`./api/admin/materials/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Delete failed');
+      await Promise.all([refreshCatalogIndex(), refreshAdminStatus()]);
+      showToast(`Deleted "${id}".`);
+    } catch (err) {
+      showToast(`Delete failed: ${err.message}`);
+    }
+  });
+
+  els.adminRestoreInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await fetch('./api/admin/import-backup', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ materials: parsed.materials || [] }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Restore failed');
+      await Promise.all([refreshCatalogIndex(), refreshAdminStatus()]);
+      showToast(`Restored ${data.restored} admin-uploaded material(s)!`);
+    } catch (err) {
+      showToast(`Restore error: ${err.message}`);
+    }
   });
 }
 
@@ -473,21 +847,12 @@ async function init() {
   initTheme();
   bindEvents();
   try {
-    const res = await fetch('./catalog-index.json');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    state.items = data.items || [];
-    state.stats = data;
-
-    els.statMaterials.textContent = String(data.totalMaterials || state.items.length);
-    els.statFiles.textContent = String(data.totalFiles || 0);
-    els.statSize.textContent = data.totalVerbatimFormatted || '';
-
-    populateCategoryOptions();
-    renderKindTabs();
-    renderGrid();
+    await refreshCatalogIndex();
   } catch (err) {
     els.resultsSummary.textContent = `Failed to load catalog-index.json: ${err.message}`;
+  }
+  if (new URLSearchParams(window.location.search).get('admin') === '1') {
+    openAdminModal();
   }
 }
 
