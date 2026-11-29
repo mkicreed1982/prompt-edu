@@ -1,11 +1,44 @@
 {
-  "generatedAt": "2026-11-29T15:01:51.545Z",
+  "generatedAt": "2026-11-29T20:29:54.021Z",
   "sourceRoot": "E:\\landpage\\content",
-  "totalMaterials": 90,
-  "totalFiles": 330,
-  "totalVerbatimBytes": 4007270,
-  "totalVerbatimFormatted": "3.82 MB",
+  "totalMaterials": 91,
+  "totalFiles": 331,
+  "totalVerbatimBytes": 4018419,
+  "totalVerbatimFormatted": "3.83 MB",
   "items": [
+    {
+      "id": "hook-factory",
+      "title": "Hook-factory",
+      "subtitle": "Send the .zip to any agent, or install it manually via your AI app's skills settings.",
+      "kind": "Skill",
+      "category": "Admin Uploads",
+      "difficulty": "Intermediate",
+      "format": "Complete .ZIP (10.9 KB)",
+      "extension": ".zip",
+      "fileCount": 1,
+      "totalBytes": 11149,
+      "sizeFormatted": "10.9 KB",
+      "charCount": 11099,
+      "materialUrl": "materials/hook-factory.json",
+      "downloadZip": "downloads/hook-factory.zip",
+      "defaultFilename": "hook-factory.prompt",
+      "originalFilename": "hook-factory.zip",
+      "badge": "ADMIN UPLOAD",
+      "tags": [
+        "An installable skill. Drop it into your agent's commands directory and it activates when you need it.  The hook pattern works in any agent harness that supports lifecycle events. This guide demonstrates it in Claude Code.  Mention hooks",
+        "guardrails",
+        "auto-formatting",
+        "notifications",
+        "or say \"hook factory",
+        "\" and the skill loads with a menu of 19 pre-built hook patterns across 5 categories."
+      ],
+      "highlights": [
+        "Complete 100% verbatim upload (1 file, 10.9 KB)"
+      ],
+      "featured": false,
+      "uploadedByAdmin": true,
+      "uploadedAt": "2026-11-29T20:29:54.004Z"
+    },
     {
       "id": "103financial-validation-engine-enhanced",
       "title": "103 Financial Validation Engine (Institutional Audit Prompt)",
