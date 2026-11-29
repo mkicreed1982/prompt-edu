@@ -1,11 +1,39 @@
 {
-  "generatedAt": "2026-11-29T20:29:54.021Z",
+  "generatedAt": "2026-11-29T22:42:11.594Z",
   "sourceRoot": "E:\\landpage\\content",
-  "totalMaterials": 91,
-  "totalFiles": 331,
-  "totalVerbatimBytes": 4018419,
-  "totalVerbatimFormatted": "3.83 MB",
+  "totalMaterials": 92,
+  "totalFiles": 336,
+  "totalVerbatimBytes": 4071082,
+  "totalVerbatimFormatted": "3.88 MB",
   "items": [
+    {
+      "id": "ai-influencer-system",
+      "title": "AI Influencer System",
+      "subtitle": "Four prompts that take you from zero to a running AI influencer. Not a face generator... a full system with consistent identity, video production pipeline, content strategy, and monetization plan",
+      "kind": "Persona Profile",
+      "category": "Admin Uploads",
+      "difficulty": "Advanced",
+      "format": "5 Complete Files (.prompt)",
+      "extension": ".prompt",
+      "fileCount": 5,
+      "totalBytes": 52663,
+      "sizeFormatted": "51.4 KB",
+      "charCount": 53650,
+      "materialUrl": "materials/ai-influencer-system.json",
+      "downloadZip": null,
+      "defaultFilename": "ai-influencer-system.prompt",
+      "originalFilename": "Character-Design-Generator.md",
+      "badge": "ADMIN UPLOAD",
+      "tags": [
+        "Four prompts"
+      ],
+      "highlights": [
+        "Complete 100% verbatim upload (5 files, 51.4 KB)"
+      ],
+      "featured": false,
+      "uploadedByAdmin": true,
+      "uploadedAt": "2026-11-29T22:42:11.590Z"
+    },
     {
       "id": "hook-factory",
       "title": "Hook-factory",
